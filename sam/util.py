@@ -7,7 +7,7 @@ import itertools
 import shutil
 import numpy as np
 import math
-import sparse
+# import sparse
 
 from pathlib import Path
 from dataclasses import dataclass
