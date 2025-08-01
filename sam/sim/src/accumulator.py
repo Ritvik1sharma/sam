@@ -1,6 +1,9 @@
 from .base import *
 from .crd_manager import CrdPtConverter
-
+import enum
+from .crd_manager import CrdHold
+from .token import StknDrop
+import numpy as np
 
 class Reduce(Primitive):
     def __init__(self, depth=1, **kwargs):
@@ -233,7 +236,6 @@ class SparseCrdPtAccumulator1(Primitive):
                 self.curr_in_outer_crdpt != "D"
             if emit_output:
                 self.emit_output.append([self.curr_in_outer_crdpt, -1])
-                # print("@@@@@", self.curr_in_outer_crdpt)
             self.curr_in_outer_crdpt = ocrd
             if self.curr_in_outer_crdpt in self.storage.keys():
                 inner_dict = self.storage[self.curr_in_outer_crdpt]
@@ -464,7 +466,6 @@ class SparseAccumulator1(Primitive):
                 self.crdpt_spacc.set_val(self.in_val.pop(0))
 
             self.crdpt_spacc.update()
-            # print(">>>>>>>>>>>>SPACC:", self.crdpt_spacc.out_outer_crdpt(), self.crdpt_spacc.out_inner_crdpt())
             self.crdpt_converter.set_outer_crdpt(self.crdpt_spacc.out_outer_crdpt())
             self.crdpt_converter.set_inner_crdpt(self.crdpt_spacc.out_inner_crdpt())
 
@@ -485,7 +486,7 @@ class SparseAccumulator1(Primitive):
                 print(self.in_val)
 
             self.done = self.crdpt_spacc.out_done() and self.crdpt_converter.out_done()
-
+            # Need to chekc the output where the Stop tokens exist
         if self.debug:
             print("Vals: ", self.in_val, "\n Done:", self.done,
                   "\n SpCrdPt Accum Done:", self.crdpt_spacc.out_done(),
@@ -573,6 +574,319 @@ class SparseAccumulator1(Primitive):
             stats_dict["total_elems"] = hits_info[2]
             stats_dict["rmw_ops"] = hits_info[3]
             stats_dict.update(self.crdpt_spacc.return_statistics())
+            stats_dict.update(super().return_statistics())
+        else:
+            stats_dict = {}
+        return stats_dict
+
+    def print_fifos(self):
+        print("Spaccumulator: None available")
+
+
+# NEW VERSION: Accumulation into a vector
+class SpAcc1New(Primitive):
+    def __init__(self, maxdim=100, block_size=1, valtype=float, last_level=True, val_stkn=False, depth=1, **kwargs):
+        super().__init__(**kwargs)
+        self.kwargs = kwargs
+        self.maxdim = maxdim
+        self.valtype = valtype
+        self.last_level = last_level
+        self.block_size = block_size
+        # Boolean flag for whether to output stop tokens on the output val stream
+        self.val_stkn = val_stkn
+
+        self.in_crd1 = []
+        self.in_crd0 = []
+        self.in_val = []
+
+        self.storage = {}
+
+        self.curr_crd1 = None
+        self.curr_crd0 = None
+        self.curr_val = None
+
+        self.curr_in_crd0 = None
+        self.curr_in_val = None
+
+        if self.get_stats:
+            self.in_crd0_fifo = 0
+            self.in_crd1_fifo = 0
+            self.in_val_fifo = 0
+
+        if self.backpressure_en:
+            self.ready_backpressure = True
+            self.data_valid = True
+            self.depth = depth
+            self.fifo_avail_inner = True
+            self.fifo_avail_outer = True
+            self.fifo_avail_val = True
+
+        self.states = enum.Enum('States', ['READY', 'ACC', 'WR', 'DONE', 'PossWR'])
+        self.curr_state = self.states.READY
+        self.next_state = self.states.READY
+        self.writeout = False
+        self.writeout_storage = []
+
+        self.seen_done = False
+        self.crd1_stkn = None
+        self.writeout_possible = False
+        self.fin_curr_crd1 = ""
+
+    def check_backpressure(self):
+        if self.backpressure_en:
+            copy_backpressure = self.ready_backpressure
+            self.ready_backpressure = True
+            return copy_backpressure
+        return True
+
+    def set_backpressure(self, backpressure):
+        if not backpressure:
+            self.ready_backpressure = False
+
+    # FIXME: (owhsu) This code is unreachable
+    def fifo_available(self, br=""):
+        assert False
+        return True
+
+    def add_child(self, child=None, branch=""):
+        if self.backpressure_en:
+            if child is not None:
+                self.backpressure.append(child)
+                self.branch.append(branch)
+
+    def update_ready(self):
+        if self.backpressure_en:
+            self.fifo_avail_outer = not (len(self.in_crd1) > self.depth)
+            self.fifo_avail_inner = not (len(self.in_crd0) > self.depth)
+            self.fifo_avail_val = not (len(self.in_val) > self.depth)
+
+    def ACC_body(self):
+        self.curr_in_crd0 = self.in_crd0.pop(0)
+        self.curr_in_val = self.in_val.pop(0)
+        # In accumulation, accumulate into memory
+        if self.debug:
+            print(f"p:{(self.curr_crd1,self.curr_in_crd0,self.curr_in_val)}", end=",")
+        if is_nc_tkn(self.curr_in_val, self.valtype) or (isinstance(self.curr_in_val, np.ndarray) and self.block_size > 1):
+            assert is_nc_tkn(self.curr_in_crd0, int), "The inner coordinate must be a non-control token"
+            if is_nc_tkn(self.curr_crd1):
+                self.crd_1 = self.curr_crd1
+
+            if self.curr_in_crd0 in self.storage.keys():
+                # Coordinate is in storage, so accumulate
+                if self.block_size == 1:
+                    self.storage[self.curr_in_crd0] += self.curr_in_val
+                else:
+                    self.storage[self.curr_in_crd0] = np.add(self.storage[self.curr_in_crd0], self.curr_in_val)
+            else:
+                # Coordinate is not in storage, so add it in
+                self.storage[self.curr_in_crd0] = self.curr_in_val
+            self.next_state = self.states.ACC
+            # print("storage",self.storage)
+        # In accumulation, if you see a stop token in the inner level, go back to start
+        elif self.curr_in_crd0 == "S0" and self.curr_in_val == "S0":  #  == is_stkn(self.curr_in_crd0):
+            assert is_stkn(self.curr_in_val) and stkn_order(self.curr_in_crd0) == stkn_order(self.curr_in_val), \
+                "Stop tokens must match for inner crd: " + str(self.curr_in_crd0) + " and val: " + str(self.curr_in_val)
+            self.next_state = self.states.READY
+        elif is_stkn(self.curr_in_crd0) and is_stkn(self.curr_in_val) and stkn_order(self.curr_in_val) > 0:  # == "S1":  #  == is_stkn(self.curr_in_crd0):
+            assert is_stkn(self.curr_in_val) and stkn_order(self.curr_in_crd0) == stkn_order(self.curr_in_val), \
+                "Stop tokens must match for inner crd: " + str(self.curr_in_crd0) + " and val: " + str(self.curr_in_val)
+            self.next_state = self.states.PossWR
+            # print(self.storage)
+            if self.debug:
+                print("LEAVE ", end="")
+        elif is_dtkn(self.curr_in_crd0):
+            assert False, "Shouldn't have done token for coordinates if in accumulate (ACC) state"
+        # Do nothing
+        else:
+            self.next_state = self.states.ACC
+
+    def update(self):
+        self.update_done()
+        self.update_ready()
+
+        # Print out debugging statements
+        # if self.debug:
+        #     print("========== " + self.name + " SPACC1 (NEW) ==========")
+        #     print("Inputs: ", self.in_crd1, self.in_crd0, self.in_val)
+        #     print("Temps: ", self.curr_crd1, self.crd1_stkn, self.curr_in_crd0, self.curr_in_val)
+        #     print("Store/Wr: ", self.storage, self.writeout_storage, self.writeout)
+        #     print("Outputs: ", self.curr_crd0, self.curr_val)
+        #     print("State: ", self.curr_state)
+
+        if self.backpressure_en:
+            self.data_valid = False
+        if (self.backpressure_en and self.check_backpressure()) or not self.backpressure_en:
+            # Update state of state machine to next state
+            self.curr_state = self.next_state
+
+            # FIXME: (owhsu) self.data_ready not defined in init
+            if self.backpressure_en:
+                self.data_valid = True
+                self.data_ready = True
+
+            if self.done:
+                # Reset things
+                # fch1, fch2 = self.crdhold_01.return_fifo()
+                # fs1, fs2, fs3 = self.spacc1_no_crdhold.return_fifo()
+                # fsd1 = self.stkndrop_crd1.return_fifo()
+                # fsd2 = self.stkndrop_crd0.return_fifo()
+                # fsd3 = self.stkndrop_val.return_fifo()
+                # self.crdhold_01 = CrdHold(fifos=[fch1, fch2], **self.kwargs)
+                #
+                # self.spacc1_no_crdhold = SpAcc1NoCrdHold(maxdim=self.maxdim, valtype=self.valtype,
+                #                                          name=self.name + "_no_crdhold",
+                #                                          fifos=[fs1, fs2, fs3], **self.kwargs)
+                # self.stkndrop_crd1 = StknDrop(fifos=[fsd1], **self.kwargs)
+                # self.stkndrop_crd0 = StknDrop(fifos=[fsd2], **self.kwargs)
+                # self.stkndrop_val = StknDrop(fifos=[fsd3], **self.kwargs)
+                pass
+
+
+            # Set when block counts should start
+            if len(self.in_crd1) > 0 or len(self.in_crd0) > 0 or len(self.in_val) > 0:
+                self.block_start = False
+
+            # Store block statistics if asked to be reported
+            if self.get_stats:
+                # What to do for drop tokens?
+                pass
+            if self.debug:
+                print("in crd: ", self.in_crd1, self.in_crd0, self.in_val, self.writeout, self.writeout_possible, self.curr_state)        
+            # Begin state machine computation
+            if self.curr_state == self.states.READY or self.curr_state == self.states.PossWR:
+                # print(f"{self.curr_state},{self.curr_crd1}", end=" ")
+                if len(self.in_crd1) > 0:
+                    if not self.writeout_possible:
+                        self.curr_crd1 = self.in_crd1.pop(0)
+                    # print(self.curr_state, self.curr_crd1, self.writeout_possible, ":", is_stkn(self.curr_crd1), is_stkn(self.curr_in_crd0), is_stkn(self.curr_in_val))
+                    if (self.writeout_possible or is_nc_tkn(self.curr_crd1)) and self.curr_state != self.states.PossWR:
+                        if self.debug:
+                            print("(e)", end=" ")
+                        if len(self.in_crd0) > 0 and len(self.in_val) > 0:
+                            self.ACC_body()
+                        else:
+                            self.next_state = self.states.ACC
+                    elif is_stkn(self.curr_crd1) and is_stkn(self.curr_in_crd0) and is_stkn(self.curr_in_val):
+                        assert is_stkn(self.curr_in_val) and stkn_order(self.curr_in_crd0) == stkn_order(self.curr_in_val), \
+                        "Stop tokens must match for inner crd: " + str(self.curr_in_crd0) + " and val: " + str(self.curr_in_val)
+                        # assert is_stkn(self.in_crd0) and is_stkn(self.in_val)
+                        # TODO: what to do when we want to writeout but writeout isn't done
+                        # Set writeout to be true, move over storage, and clear it.
+                        if self.debug:
+                            print("writeout ", self.curr_crd1, self.curr_in_crd0, self.curr_in_val)
+                        self.crd1_stkn = self.curr_crd1
+                        self.writeout = True
+                        if self.debug:
+                            print(" = ", self.storage, len(self.writeout_storage))
+                        self.curr_in_crd0 = None
+                        self.curr_in_val = None
+                        new_writeout_storage = [item for item in sorted(self.storage.items())]
+                        self.writeout_storage.extend(new_writeout_storage)
+                        # self.writeout_storage = [item for item in sorted(self.storage.items())]
+                        self.storage = {}
+                        self.next_state = self.states.READY
+                        self.writeout_possible = False
+                    elif is_dtkn(self.curr_crd1):
+                        if self.debug:
+                            print("(c)", end=" ")
+                        self.seen_done = True
+                        if self.writeout:
+                            self.next_state = self.states.WR
+                        else:
+                            self.next_state = self.states.DONE
+                        self.writeout_possible = False
+                    elif is_stkn(self.curr_crd1):
+                        if self.debug:
+                            print("(b)", end=" ")
+                        self.writeout_possible = True
+                    elif (not self.writeout_possible) and is_stkn(self.curr_in_crd0) and is_stkn(self.curr_in_val):
+                        # Wait
+                        print("(a)", end=" ")
+                        pass
+                    else:
+                        print("details are ", self.curr_state, self.writeout, self.writeout_possible, self.curr_crd1, self.curr_in_crd0, self.curr_in_val)
+                        assert False, "Can not have a coordinate token of this type: " + str(self.curr_crd1)
+            # Handle accumulation into storage
+            elif self.curr_state == self.states.ACC:
+                if len(self.in_crd0) > 0 and len(self.in_val) > 0:
+                    self.ACC_body()
+            # Finish writeout and then be done.
+            elif self.curr_state == self.states.WR:
+                if not self.writeout:
+                    self.next_state = self.states.DONE
+                else:
+                    self.next_state = self.states.WR
+            # See a done signal AND writeout is done
+            # Stay done until reset
+            elif self.curr_state == self.states.DONE:
+                self.done = True
+                self.next_state = self.states.DONE
+            # Default to the current state
+            else:
+                self.next_state = self.curr_state
+
+        # Writeout is true, so writeout the current values for storage
+        if self.writeout:
+            # Writeout is done when there are no elements left
+            if len(self.writeout_storage) == 0:
+                self.writeout = False
+                assert self.crd1_stkn is not None, "The current writeout stop token should not be None"
+                self.curr_crd0 = self.crd1_stkn
+                self.curr_val = self.crd1_stkn
+            else:
+                curr_writeout_elem = self.writeout_storage.pop(0)
+                self.curr_val = curr_writeout_elem[1]
+                self.curr_crd0 = curr_writeout_elem[0]
+                # self.fin_crd_1 = self.crd_1
+
+        elif self.done:
+            self.curr_val = 'D'
+            self.curr_crd0 = 'D'
+        else:
+            self.curr_val = ""
+            self.curr_crd0 = ""
+            
+        # Update the current state
+        self.curr_state = self.next_state
+
+        # if self.debug:
+        #     print(self.in_crd1, self.in_crd0, self.in_val)
+        #     print(f"{self.curr_crd1}, {self.curr_crd0}, {self.curr_val}")
+
+    def set_in_crd0(self, crd, parent=None):
+        if crd != '' and crd is not None:
+            self.in_crd0.append(crd)
+        if self.backpressure_en:
+            parent.set_backpressure(self.fifo_avail_inner)
+
+    def set_in_crd1(self, crd, parent=None):
+        if crd != '' and crd is not None:
+            self.in_crd1.append(crd)
+        if self.backpressure_en:
+            parent.set_backpressure(self.fifo_avail_outer)
+
+    def set_val(self, val, parent=None):
+        if val != '' and val is not None:
+            self.in_val.append(val)
+        if self.backpressure_en:
+            parent.set_backpressure(self.fifo_avail_val)
+
+    def out_crd0(self):
+        if (self.backpressure_en and self.data_valid) or not self.backpressure_en:
+            return self.curr_crd0
+
+    # def out_crd1(self):
+    #     if (self.backpressure_en and self.data_valid) or not self.backpressure_en:
+    #         return self.fin_curr_crd1
+
+    def out_val(self):
+        if (self.backpressure_en and self.data_valid) or not self.backpressure_en:
+            return self.curr_val
+
+    def return_statistics(self):
+        if self.get_stats:
+            stats_dict = {}
+            # TODO: Finish adding in other statistics
             stats_dict.update(super().return_statistics())
         else:
             stats_dict = {}

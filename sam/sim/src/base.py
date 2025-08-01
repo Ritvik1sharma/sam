@@ -18,6 +18,15 @@ def is_valid_ref(elem, dim=10):
     valid_tkns = ['', 'D', 'N'] + gen_stkns(dim)
     return isinstance(elem, int) or elem in valid_tkns
 
+# Checks if a token is a non-control (numerical) token
+def is_nc_tkn(elem, datatype=int):
+    return isinstance(elem, datatype)
+
+
+def is_dtkn(elem):
+    if isinstance(elem, str):
+        return elem == 'D'
+    return False
 
 def is_valid_crdpt(elem):
     valid_tkns = ['', 'D']
